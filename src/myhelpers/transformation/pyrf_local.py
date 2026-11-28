@@ -149,10 +149,15 @@ def psd(
     coords = [freqs, *[inp.coords[dim].data for dim in inp.dims[1:]]]
     dims = ["f", *inp.dims[1:]]
     attrs: dict[str, str] = {}
-    units = inp.attrs.get("UNITS", inp.attrs.get("units"))
+    units = inp.attrs.get("UNITS", inp.attrs.get("units", inp.attrs.get("Units")))
     if units:
         power_units = f"{units}^2"
-        attrs["UNITS"] = f"{power_units}/Hz" if scaling == "density" else power_units
+        attrs["Units"] = [
+            "Hz",
+            f"{power_units}/Hz" if scaling == "density" else power_units,
+            f"{power_units}/Hz" if scaling == "density" else power_units,
+            f"{power_units}/Hz" if scaling == "density" else power_units,
+        ]
 
     return xr.DataArray(p_xx, coords=coords, dims=dims, attrs=attrs)
 

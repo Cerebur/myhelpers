@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import csv
+import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from spiceypy import cyice
+from tqdm import tqdm
 
 from myhelpers.mission_info.messenger import (
     aberrate_positions as _aberrate_positions,
@@ -41,6 +44,262 @@ _POSSIBLE_DATASETS: dict[str, str | list[str]] = {
 
 _CACHE_VERSION = 2
 _DATASET_CACHE_VERSIONS = {"Hollman2026": 3}
+_META_CACHE_VERSION = 2
+_META_COLUMNS = [
+    "event_id",
+    "crossing_id",
+    "orbit_num",
+    "direction",
+    "type",
+    "catalogue",
+    "datetime",
+    "pair_id",
+    "x",
+    "y",
+    "z",
+]
+_EVENT_BY_INDEX = {
+    1: "inbound_bow_shock",
+    2: "inbound_bow_shock",
+    3: "inbound_magnetopause",
+    4: "inbound_magnetopause",
+    5: "outbound_magnetopause",
+    6: "outbound_magnetopause",
+    7: "outbound_bow_shock",
+    8: "outbound_bow_shock",
+}
+
+_HOLLMAN_TYPE_BY_LABEL = {
+    ("BS_IN", "Inwards"): 1,
+    ("BS_OUT", "Inwards"): 2,
+    ("MP_IN", "Inwards"): 3,
+    ("MP_OUT", "Inwards"): 4,
+    ("MP_OUT", "Outwards"): 5,
+    ("MP_IN", "Outwards"): 6,
+    ("BS_OUT", "Outwards"): 7,
+    ("BS_IN", "Outwards"): 8,
+}
+
+_DIRECTION_BY_INDEX = {
+    **{index: "inbound" for index in range(1, 5)},
+    **{index: "outbound" for index in range(5, 9)},
+}
+_TYPE_BY_INDEX = {
+    index: f"{index if index % 2 else index - 1}.{1 if index % 2 else 2}"
+    for index in range(1, 9)
+}
+
+_COLUMN_DESCRIPTIONS = {
+    "event_id": "Orbit and physical region event identifier.",
+    "crossing_id": "Stable unique Meta catalogue row identifier.",
+    "index": (
+        "Crossing index: 1/2 inbound bow shock, 3/4 inbound magnetopause, "
+        "5/6 outbound magnetopause, 7/8 outbound bow shock."
+    ),
+    "datetime": "Crossing timestamp in UTC.",
+    "orbit_number": "MESSENGER orbit number.",
+    "orbit_num": "MESSENGER orbit number.",
+    "direction": "Spacecraft travel direction through the region.",
+    "type": "Crossing type identifier.",
+    "catalogue": "Name of the source crossing catalogue.",
+    "pair_id": "Source crossing-pair identifier; missing when not available.",
+    "pair_id": "Meta crossing-pair identifier; missing when not available.",
+    "x_mso": "Spacecraft X position in MSO coordinates (km).",
+    "y_mso": "Spacecraft Y position in MSO coordinates (km).",
+    "z_mso": "Spacecraft Z position in MSO coordinates (km).",
+    "x": "Spacecraft X position in aberrated MSM coordinates (km).",
+    "y": "Spacecraft Y position in aberrated MSM coordinates (km).",
+    "z": "Spacecraft Z position in aberrated MSM coordinates (km).",
+}
+
+
+def _read_catalogue_text(path: Path) -> pd.DataFrame:
+    """Read a tab-separated cache and restore its recorded pandas dtypes."""
+    schema = None
+    with path.open(encoding="utf-8") as text_file:
+        for line in text_file:
+            if line.startswith("# Schema: "):
+                schema = json.loads(line.removeprefix("# Schema: "))
+                break
+
+    frame = pd.read_csv(
+        path,
+        sep="\t",
+        comment="#",
+        keep_default_na=False,
+        na_values=[r"\N"],
+        skipinitialspace=True,
+    )
+    for column in frame.columns:
+        if frame[column].dtype == object:
+            frame[column] = frame[column].map(
+                lambda value: value.rstrip() if isinstance(value, str) else value
+            )
+        if column == "datetime":
+            frame[column] = pd.to_datetime(frame[column], utc=True)
+            continue
+        dtype = schema.get(column) if schema else None
+        if dtype and dtype != "object":
+            try:
+                frame[column] = frame[column].astype(dtype)
+            except (TypeError, ValueError):
+                pass
+    return frame
+
+
+def _read_catalogue_cache(
+    parquet_path: Path, text_path: Path
+) -> tuple[pd.DataFrame | None, str | None]:
+    """Prefer Parquet, falling back to a valid text cache if needed."""
+    if parquet_path.is_file():
+        try:
+            return pd.read_parquet(parquet_path), "parquet"
+        except Exception:
+            pass
+    if text_path.is_file():
+        try:
+            return _read_catalogue_text(text_path), "text"
+        except Exception:
+            pass
+    return None, None
+
+
+def _write_catalogue_text(
+    frame: pd.DataFrame,
+    path: Path,
+    *,
+    dataset: str,
+    cache_version: int,
+    source_files: list[str],
+    local: bool,
+    parquet_path: Path,
+) -> None:
+    """Write a human-readable tab-separated cache with a commented metadata header."""
+    temporary_path = path.with_suffix(".tmp.txt")
+    schema = {column: str(dtype) for column, dtype in frame.dtypes.items()}
+    if dataset == "Meta":
+        source_catalogues = {
+            name: [files] if isinstance(files, str) else files
+            for name, files in _POSSIBLE_DATASETS.items()
+        }
+    else:
+        source_catalogues = {dataset: source_files}
+    lines = [
+        "# Catalogue cache metadata",
+        f"# Dataset: {dataset}",
+        (
+            "# Product: Combined multi-catalogue table with aberrated MSM positions."
+            if dataset == "Meta"
+            else "# Product: Standardized crossing rows with spacecraft positions."
+        ),
+        f"# Cache version: {cache_version}",
+        f"# Source catalogues and files: {json.dumps(source_catalogues, ensure_ascii=False)}",
+        f"# Source files: {json.dumps(source_files, ensure_ascii=False)}",
+        f"# Cache location: {'local' if local else 'remote'}",
+        f"# Parquet companion: {parquet_path.name}",
+        f"# Text file: {path.name}",
+        f"# Rows: {len(frame)}",
+        "# Row order: increasing numeric orbit, then crossing type; missing values last",
+        "# Delimiter: tab (\\t)",
+        r"# Missing values: \N",
+        "# Timestamp convention: UTC",
+        "# Position units: km",
+        (
+            "# Position coordinates: aberrated MSM (columns x, y, z)."
+            if dataset == "Meta"
+            else "# Position coordinates: MSO (columns x_mso, y_mso, z_mso)."
+        ),
+        f"# Schema: {json.dumps(schema, ensure_ascii=False)}",
+        "# Column descriptions:",
+    ]
+    for column in frame.columns:
+        description = _COLUMN_DESCRIPTIONS.get(
+            column, "Additional catalogue or user-provided column."
+        )
+        missing = int(frame[column].isna().sum())
+        lines.append(
+            f"#   {column} | dtype={frame[column].dtype} | missing={missing} | "
+            f"{description}"
+        )
+    lines.extend(["# End metadata", ""])
+    display_values = [
+        [r"\N" if pd.isna(value) else str(value) for value in frame[column]]
+        for column in frame.columns
+    ]
+    widths = [
+        max([len(column), *(len(value) for value in values)])
+        for column, values in zip(frame.columns, display_values)
+    ]
+    numeric_columns = [pd.api.types.is_numeric_dtype(dtype) for dtype in frame.dtypes]
+    header = [column.ljust(width) for column, width in zip(frame.columns, widths)]
+    with temporary_path.open("w", encoding="utf-8", newline="") as text_file:
+        text_file.write("\n".join(lines))
+        writer = csv.writer(text_file, delimiter="\t", lineterminator="\n")
+        writer.writerow(header)
+        for row_idx in range(len(frame)):
+            row = []
+            for column_idx, values in enumerate(display_values):
+                value = values[row_idx]
+                width = widths[column_idx]
+                if column_idx == len(frame.columns) - 1:
+                    row.append(value)
+                elif numeric_columns[column_idx]:
+                    row.append(value.rjust(width))
+                else:
+                    row.append(value.ljust(width))
+            writer.writerow(row)
+    temporary_path.replace(path)
+
+
+def _save_catalogue_cache(
+    frame: pd.DataFrame,
+    parquet_path: Path,
+    *,
+    dataset: str,
+    cache_version: int,
+    source_files: list[str],
+    local: bool,
+) -> None:
+    """Save the same dataframe as the default Parquet cache and a text companion."""
+    parquet_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_parquet_path = parquet_path.with_suffix(".tmp.parquet")
+    frame.to_parquet(temporary_parquet_path, index=False)
+    temporary_parquet_path.replace(parquet_path)
+    _write_catalogue_text(
+        frame,
+        parquet_path.with_suffix(".txt"),
+        dataset=dataset,
+        cache_version=cache_version,
+        source_files=source_files,
+        local=local,
+        parquet_path=parquet_path,
+    )
+
+
+def _meta_source_files() -> list[str]:
+    return sorted(
+        {
+            filename
+            for files in _POSSIBLE_DATASETS.values()
+            for filename in ([files] if isinstance(files, str) else files)
+        }
+    )
+
+
+def _sort_meta_catalogue(frame: pd.DataFrame) -> pd.DataFrame:
+    """Sort Meta rows by numeric orbit, including placeholder event rows."""
+    result = frame.copy()
+    orbit_order = pd.to_numeric(result["orbit_num"], errors="coerce").astype("Int64")
+    event_orbit = pd.to_numeric(
+        result["event_id"].astype("string").str.extract(r"^orbit-(\d+)-", expand=False),
+        errors="coerce",
+    ).astype("Int64")
+    result["_orbit_order"] = orbit_order.fillna(event_orbit)
+    return result.sort_values(
+        ["_orbit_order", "type", "catalogue", "datetime", "event_id"],
+        na_position="last",
+        ignore_index=True,
+    ).drop(columns="_orbit_order")
 
 
 def _load_spacecraft_positions(times: pd.Series) -> pd.DataFrame:
@@ -162,16 +421,6 @@ def _read_philpott(path: Path) -> pd.DataFrame:
 def _read_hollman(path: Path) -> pd.DataFrame:
     """Read Hollman crossings and assign indices from label and direction."""
     raw = pd.read_csv(path)
-    index_by_label_direction = {
-        ("BS_IN", "Inwards"): 1,
-        ("BS_OUT", "Inwards"): 2,
-        ("MP_IN", "Inwards"): 3,
-        ("MP_OUT", "Inwards"): 4,
-        ("MP_OUT", "Outwards"): 5,
-        ("MP_IN", "Outwards"): 6,
-        ("BS_OUT", "Outwards"): 7,
-        ("BS_IN", "Outwards"): 8,
-    }
     unphysical_label_directions = {
         ("UNPHYSICAL (SW -> MSp)", "Inwards"),
         ("UNPHYSICAL (MSp -> SW)", "Outwards"),
@@ -179,7 +428,7 @@ def _read_hollman(path: Path) -> pd.DataFrame:
     label_direction = pd.Series(
         zip(raw["Label"], raw["Trajectory Direction"]), index=raw.index
     )
-    crossing_indices = label_direction.map(index_by_label_direction)
+    crossing_indices = label_direction.map(_HOLLMAN_TYPE_BY_LABEL)
     unknown = crossing_indices.isna() & ~label_direction.isin(
         unphysical_label_directions
     )
@@ -268,6 +517,230 @@ def _read_sun(directory: Path) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["index", "datetime", "pair_id"])
 
 
+def _build_meta_catalogue(local: bool) -> pd.DataFrame:
+    """Combine source catalogues into region-event groups and crossing rows."""
+    source_frames: list[pd.DataFrame] = []
+    pair_keys: dict[tuple[str, int, int], int] = {}
+    next_pair_id = 1
+
+    for catalogue in tqdm(_POSSIBLE_DATASETS):
+        source = load_crossing_catalogue(
+            catalogue, local=local, aberrated=True, coords="msm"
+        )
+        index = pd.to_numeric(source["index"], errors="coerce")
+        usable = index.isin(_EVENT_BY_INDEX)
+        source = source.loc[usable].copy()
+        index = index.loc[usable].astype(int)
+        if source.empty:
+            continue
+
+        meta = pd.DataFrame(index=source.index)
+        meta["orbit_num"] = source["orbit_number"].astype("Int64")
+        meta["direction"] = index.map(_DIRECTION_BY_INDEX)
+        meta["type"] = index.map(_TYPE_BY_INDEX)
+        meta["catalogue"] = catalogue
+        meta["datetime"] = pd.to_datetime(source["datetime"], utc=True)
+        meta["event_id"] = [
+            (
+                f"orbit-{int(orbit)}-{_EVENT_BY_INDEX[crossing_index]}"
+                if not pd.isna(orbit)
+                else pd.NA
+            )
+            for orbit, crossing_index in zip(meta["orbit_num"], index)
+        ]
+        meta["pair_id"] = pd.Series(pd.NA, index=source.index, dtype="Int64")
+        source_pair_ids = source["pair_id"]
+        for row_index, orbit, crossing_index, source_pair_id in zip(
+            source.index, meta["orbit_num"], index, source_pair_ids
+        ):
+            if pd.isna(orbit) or pd.isna(source_pair_id):
+                continue
+            key = (catalogue, int(orbit), int(source_pair_id))
+            if key not in pair_keys:
+                pair_keys[key] = next_pair_id
+                next_pair_id += 1
+            meta.loc[row_index, "pair_id"] = pair_keys[key]
+
+        if catalogue != "Hollman2026":
+            # Some catalogues contain a crossing without an explicit source
+            # pair ID. Pair unmatched .1/.2 rows in time order within the same
+            # orbit and region event when both sides are present.
+            for first_index, second_index in ((1, 2), (3, 4), (5, 6), (7, 8)):
+                for orbit in meta["orbit_num"].dropna().unique():
+                    orbit_mask = meta["orbit_num"].eq(orbit)
+                    first_rows = meta.loc[
+                        orbit_mask & index.eq(first_index) & meta["pair_id"].isna()
+                    ].sort_values("datetime")
+                    second_rows = meta.loc[
+                        orbit_mask & index.eq(second_index) & meta["pair_id"].isna()
+                    ].sort_values("datetime")
+                    for first_row, second_row in zip(
+                        first_rows.index, second_rows.index
+                    ):
+                        print(
+                            "Finding unmatched crossings, for which a match could be made. Manual intervention required"
+                        )
+                        raise
+                        meta.loc[[first_row, second_row], "pair_id"] = next_pair_id
+                        next_pair_id += 1
+
+        if catalogue == "Hollman2026":
+            # If the catalogue is Hollman, then the type identifiers have to be defined with respect to the physical region crossings
+            # This is already done in the Hollman catalogue, so I just need to directly import the index values as types
+            meta["type"] = source["index"]
+        # Other catalogues use labels such as "1.1" and "1.2"; represent
+        # these and Hollman's integer labels as numeric values consistently.
+        meta["type"] = meta["type"].astype("Float32")
+        meta["pair_id"] = meta["pair_id"].astype("Int64")
+        meta[["x", "y", "z"]] = source[["x_msm'", "y_msm'", "z_msm'"]].to_numpy()
+        source_frames.append(meta.reset_index(drop=True))
+
+    result = (
+        pd.concat(source_frames, ignore_index=True)
+        if source_frames
+        else pd.DataFrame(columns=_META_COLUMNS)
+    )
+
+    # Preserve the four event identifiers for every orbit, including a single
+    # all-missing row when no source reports a particular region event.
+    known_orbits = sorted(
+        {
+            int(orbit)
+            for frame in source_frames
+            for orbit in frame["orbit_num"].dropna().unique()
+        }
+    )
+    expected_events = {
+        f"orbit-{orbit}-{event_name}"
+        for orbit in known_orbits
+        for event_name in dict.fromkeys(_EVENT_BY_INDEX.values())
+    }
+    present_events = set(result["event_id"].dropna())
+    missing_events = expected_events - present_events
+    if missing_events:
+        # Leave absent columns out of the input frame; concat will add their
+        # missing values without using all-NA placeholder columns to infer dtypes.
+        placeholders = pd.DataFrame({"event_id": sorted(missing_events)})
+        result = pd.concat([result, placeholders], ignore_index=True)
+
+    result = result.reindex(columns=_META_COLUMNS)
+    result = _sort_meta_catalogue(result)
+    crossing_ids = pd.Series(pd.NA, index=result.index, dtype="Int64")
+    crossing_rows = result["catalogue"].notna()
+    crossing_ids.loc[crossing_rows] = np.arange(1, int(crossing_rows.sum()) + 1)
+    result["crossing_id"] = crossing_ids
+    return result
+
+
+def save_meta_catalogue(frame: pd.DataFrame, local: bool = True) -> Path:
+    """Save a Meta catalogue DataFrame, including any user-added columns.
+
+    The required Meta columns are kept first; additional columns are retained
+    after them. The saved catalogue is loaded by ``load_crossing_catalogue``.
+    """
+    missing_columns = [column for column in _META_COLUMNS if column not in frame]
+    if missing_columns:
+        raise ValueError(
+            "Meta catalogue is missing required columns: " + ", ".join(missing_columns)
+        )
+    directory = CTLG_DIR_LOCAL if local else CTLG_DIR_REMOTE
+    cache_path = directory / f"Meta_v{_META_CACHE_VERSION}.parquet"
+    directory.mkdir(parents=True, exist_ok=True)
+    ordered_columns = _META_COLUMNS + [
+        column for column in frame.columns if column not in _META_COLUMNS
+    ]
+    frame_to_save = _sort_meta_catalogue(frame.loc[:, ordered_columns])
+    frame_to_save["type"] = pd.to_numeric(
+        frame_to_save["type"], errors="coerce"
+    ).astype("Float32")
+    _save_catalogue_cache(
+        frame_to_save,
+        cache_path,
+        dataset="Meta",
+        cache_version=_META_CACHE_VERSION,
+        source_files=_meta_source_files(),
+        local=local,
+    )
+    return cache_path
+
+
+def _load_meta_catalogue(local: bool, resave: bool) -> pd.DataFrame:
+    """Load Meta from cache, rebuilding it if a source catalogue is absent."""
+    directory = CTLG_DIR_LOCAL if local else CTLG_DIR_REMOTE
+    cache_path = directory / f"Meta_v{_META_CACHE_VERSION}.parquet"
+    text_cache_path = cache_path.with_suffix(".txt")
+    existing, cache_format = _read_catalogue_cache(cache_path, text_cache_path)
+    if existing is None and _META_CACHE_VERSION > 1:
+        legacy_path = directory / f"Meta_v{_META_CACHE_VERSION - 1}.parquet"
+        existing, _ = _read_catalogue_cache(
+            legacy_path, legacy_path.with_suffix(".txt")
+        )
+        if existing is not None:
+            cache_format = "legacy"
+    existing_order_changed = False
+    if existing is not None:
+        if "type" in existing:
+            existing["type"] = pd.to_numeric(existing["type"], errors="coerce").astype(
+                "Float32"
+            )
+        sorted_existing = _sort_meta_catalogue(existing)
+        existing_order_changed = not existing.reset_index(drop=True).equals(
+            sorted_existing
+        )
+        existing = sorted_existing
+        included = (
+            set(existing["catalogue"].dropna()) if "catalogue" in existing else set()
+        )
+        if (
+            not resave
+            and cache_format != "legacy"
+            and set(_POSSIBLE_DATASETS).issubset(included)
+        ):
+            if existing_order_changed or cache_format == "text":
+                save_meta_catalogue(existing, local=local)
+            elif cache_format == "parquet" and not text_cache_path.is_file():
+                _write_catalogue_text(
+                    existing,
+                    text_cache_path,
+                    dataset="Meta",
+                    cache_version=_META_CACHE_VERSION,
+                    source_files=_meta_source_files(),
+                    local=local,
+                    parquet_path=cache_path,
+                )
+            return existing
+
+    rebuilt = _build_meta_catalogue(local)
+    if existing is not None:
+        extra_columns = [
+            column
+            for column in existing.columns
+            if column not in _META_COLUMNS and column not in rebuilt.columns
+        ]
+        if extra_columns:
+            # Match old annotations to rebuilt source rows using their stable
+            # event/source/type/time/pair identity. New rows receive nulls.
+            key_columns = [
+                column
+                for column in ("event_id", "catalogue", "type", "datetime", "pair_id")
+                if column in existing and column in rebuilt
+            ]
+            old = existing[key_columns + extra_columns].copy()
+            old["_occurrence"] = old.groupby(key_columns, dropna=False).cumcount()
+            rebuilt["_occurrence"] = rebuilt.groupby(
+                key_columns, dropna=False
+            ).cumcount()
+            rebuilt = rebuilt.merge(
+                old,
+                on=key_columns + ["_occurrence"],
+                how="left",
+                sort=False,
+            ).drop(columns="_occurrence")
+    rebuilt = _sort_meta_catalogue(rebuilt)
+    save_meta_catalogue(rebuilt, local=local)
+    return rebuilt
+
+
 def load_crossing_catalogue(
     dataset: str,
     local: bool = True,
@@ -277,7 +750,7 @@ def load_crossing_catalogue(
 ) -> pd.DataFrame:
     """Load a Mercury crossing catalogue in a consistent tabular format.
 
-    The returned table has one row per crossing and the columns ``index``,
+    Non-Meta catalogues return one row per crossing with ``index``,
     ``datetime``, ``orbit_number``, ``pair_id``, and three position columns.
     Position column suffixes reflect the requested frame and aberration state:
     ``_mso``, ``_msm``, ``_mso'``, or ``_msm'``. Datetimes are UTC-aware.
@@ -293,13 +766,14 @@ def load_crossing_catalogue(
     or ``"MSM"`` (case-insensitive). A prime suffix marks aberrated positions.
 
     Args:
-        dataset: Catalogue name: ``Winslow2013``, ``Philpott2019``,
-            ``Hollman2026``, ``Zhong2024``, or ``Sun2026``.
+        dataset: Catalogue name: ``Meta``, ``Winslow2013``, ``Philpott2019``,
+            ``Hollman2026``, ``Zhong2024``, or ``Sun2026``. Meta always returns
+            aberrated MSM coordinates in columns ``x``, ``y``, and ``z``.
         local: If ``True``, read the catalogue from the local data directory;
             otherwise read it from the remote catalogue directory.
-        resave: If ``True``, rebuild and overwrite the cached Parquet dataframe.
-            By default an existing cache is loaded; if no cache exists, it is
-            created before returning the dataframe.
+        resave: If ``True``, rebuild and overwrite both cache files. Parquet is
+            preferred when loading; the tab-separated text cache is used if
+            Parquet is absent. If neither exists, both are created.
         aberrated: If ``True``, rotate the MSO positions into aberrated
             coordinates using the angle associated with each row's orbit number.
         coords: Coordinate system for the returned positions: ``"mso"`` or
@@ -309,7 +783,10 @@ def load_crossing_catalogue(
         A DataFrame with the catalogue columns and spacecraft position in the
         requested coordinate system. Position column suffixes identify the
         requested frame and whether aberration was applied. Missing orbit and
-        pair numbers are nullable integers.
+        pair numbers are nullable integers. Meta has the columns
+        ``event_id``, ``orbit_num``, ``direction``, ``type``, ``catalogue``,
+        ``crossing_id``, ``datetime``, ``pair_id``, ``x``, ``y``, and ``z``, followed by any
+        additional columns previously saved with ``save_meta_catalogue``.
 
     Raises:
         ValueError: If ``dataset`` or ``coords`` is unsupported, or the
@@ -317,19 +794,30 @@ def load_crossing_catalogue(
         FileNotFoundError: If a source catalogue, orbit-number file, or
             aberration-angle file is absent.
     """
-    if dataset not in _POSSIBLE_DATASETS:
-        supported = ", ".join(_POSSIBLE_DATASETS)
+    if dataset not in _POSSIBLE_DATASETS and dataset != "Meta":
+        supported = ", ".join(["Meta", *_POSSIBLE_DATASETS])
         raise ValueError(f"Unknown catalogue {dataset!r}. Choose from: {supported}.")
     coordinate_system = coords.lower()
     if coordinate_system not in {"mso", "msm"}:
         raise ValueError("coords must be either 'MSO' or 'MSM'.")
 
+    if dataset == "Meta":
+        if not aberrated or coordinate_system != "msm":
+            raise ValueError(
+                "The coordinates of the meta catalogue are fixed to aberrated MSM."
+            )
+        return _load_meta_catalogue(local=local, resave=resave)
+
     directory = CTLG_DIR_LOCAL if local else CTLG_DIR_REMOTE
     cache_version = _DATASET_CACHE_VERSIONS.get(dataset, _CACHE_VERSION)
     cache_path = directory / f"{dataset}_v{cache_version}.parquet"
-    if cache_path.is_file() and not resave:
-        frame = pd.read_parquet(cache_path)
-    else:
+    text_cache_path = cache_path.with_suffix(".txt")
+    frame, cache_format = (
+        _read_catalogue_cache(cache_path, text_cache_path)
+        if not resave
+        else (None, None)
+    )
+    if frame is None:
         files = _POSSIBLE_DATASETS[dataset]
         if isinstance(files, str):
             path = directory / files
@@ -365,10 +853,37 @@ def load_crossing_catalogue(
             [frame, _load_spacecraft_positions(frame["datetime"])], axis=1
         )
 
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_cache_path = cache_path.with_suffix(".tmp.parquet")
-        frame.to_parquet(temporary_cache_path, index=False)
-        temporary_cache_path.replace(cache_path)
+        source_files = [files] if isinstance(files, str) else files
+        _save_catalogue_cache(
+            frame,
+            cache_path,
+            dataset=dataset,
+            cache_version=cache_version,
+            source_files=source_files,
+            local=local,
+        )
+
+    source_spec = _POSSIBLE_DATASETS[dataset]
+    source_files = [source_spec] if isinstance(source_spec, str) else source_spec
+    if cache_format == "parquet" and not text_cache_path.is_file():
+        _write_catalogue_text(
+            frame,
+            text_cache_path,
+            dataset=dataset,
+            cache_version=cache_version,
+            source_files=source_files,
+            local=local,
+            parquet_path=cache_path,
+        )
+    elif cache_format == "text":
+        _save_catalogue_cache(
+            frame,
+            cache_path,
+            dataset=dataset,
+            cache_version=cache_version,
+            source_files=source_files,
+            local=local,
+        )
 
     if aberrated:
         frame = _aberrate_positions(frame, ("x_mso", "y_mso", "z_mso"))
@@ -378,8 +893,5 @@ def load_crossing_catalogue(
         )
     position_suffix = coordinate_system + ("'" if aberrated else "")
     return frame.rename(
-        columns={
-            f"{axis}_mso": f"{axis}_{position_suffix}"
-            for axis in ("x", "y", "z")
-        }
+        columns={f"{axis}_mso": f"{axis}_{position_suffix}" for axis in ("x", "y", "z")}
     )

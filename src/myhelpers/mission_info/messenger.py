@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Sequence
+from typing import Sequence, cast, overload
 
 import numpy as np
 import pandas as pd
@@ -121,17 +121,66 @@ def aberrate_vectors(
     return transform_to_aberrated_coordinates(vector_array, orbit_angles)
 
 
+@overload
 def aberrate_positions(
-    frame: pd.DataFrame,
+    positions: pd.DataFrame,
     position_columns: tuple[str, str, str] = ("X", "Y", "Z"),
-) -> pd.DataFrame:
-    """Rotate MSO positions using the frame's known orbit numbers."""
-    vectors = frame[list(position_columns)].to_numpy(dtype=float)
-    transformed = aberrate_vectors(vectors, frame["orbit_number"])
+    *,
+    orbit_numbers: Sequence[int] | np.ndarray | pd.Series | None = None,
+) -> pd.DataFrame: ...
 
-    result = frame.copy()
-    result[list(position_columns)] = transformed
-    return result
+
+@overload
+def aberrate_positions(
+    positions: np.ndarray,
+    position_columns: tuple[str, str, str] = ("X", "Y", "Z"),
+    *,
+    orbit_numbers: Sequence[int] | np.ndarray | pd.Series | None = None,
+) -> np.ndarray: ...
+
+
+def aberrate_positions(
+    positions: pd.DataFrame | np.ndarray,
+    position_columns: tuple[str, str, str] = ("X", "Y", "Z"),
+    *,
+    orbit_numbers: Sequence[int] | np.ndarray | pd.Series | None = None,
+) -> pd.DataFrame | np.ndarray:
+    """Rotate MSO positions supplied as a DataFrame or an ``(N, 3)`` array.
+
+    For a DataFrame, the position components are selected by ``position_columns``.
+    Orbit numbers may be supplied explicitly or read from its ``orbit_number``
+    column. For an array, ``orbit_numbers`` must be supplied explicitly. The
+    input type and, for DataFrames, the other columns and index are preserved.
+
+    Args:
+        positions: A DataFrame containing position columns or a NumPy array of
+            shape ``(N, 3)`` containing x, y, and z components.
+        position_columns: Names of the x, y, and z columns when ``positions``
+            is a DataFrame.
+        orbit_numbers: One orbit number per position. When omitted for a
+            DataFrame, the values are read from its ``orbit_number`` column.
+
+    Returns:
+        The aberrated positions, as a DataFrame or array matching the input.
+
+    Raises:
+        ValueError: If orbit numbers are unavailable or do not match the number
+            of positions, or if the position array does not have shape ``(N, 3)``.
+        KeyError: If a DataFrame lacks the requested position or orbit columns.
+    """
+    if isinstance(positions, pd.DataFrame):
+        vectors = positions[list(position_columns)].to_numpy(dtype=float)
+        if orbit_numbers is None:
+            orbit_numbers = cast(pd.Series, positions["orbit_number"])
+        transformed = aberrate_vectors(vectors, orbit_numbers)
+
+        result = positions.copy()
+        result[list(position_columns)] = transformed
+        return result
+
+    if orbit_numbers is None:
+        raise ValueError("orbit_numbers must be provided when positions is an array.")
+    return aberrate_vectors(positions, orbit_numbers)
 
 
 __all__ = [

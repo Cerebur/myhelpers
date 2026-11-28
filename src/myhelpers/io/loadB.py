@@ -414,6 +414,7 @@ def load_mag_data_messenger(
         df = df.loc[
             (df["datetime"] >= requested_start) & (df["datetime"] <= requested_end)
         ]
+        units_B = "nT"
     else:
         if not data_local:
             raise Warning(
@@ -462,6 +463,7 @@ def load_mag_data_messenger(
         else:
             df = pd.DataFrame(columns=["datetime", "X", "Y", "Z", "Bx", "By", "Bz"])
         file_paths = [str(csv_path)]
+        units_B = "nT"
 
     # If aberrated coordinates, convert them
     if aberrated:
@@ -490,7 +492,7 @@ def load_mag_data_messenger(
         df[["Bx", "By", "Bz"]],
         coords=dict(time=df["datetime"], comp=["x", "y", "z"]),
         dims=["time", "comp"],
-        attrs={"Coordinate System": output_coordinate_system},
+        attrs={"Coordinate System": output_coordinate_system, "Units": units_B},
     )
     pos_mso = xr.DataArray(
         df[["X", "Y", "Z"]],
