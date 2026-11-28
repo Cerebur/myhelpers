@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -102,8 +103,7 @@ _COLUMN_DESCRIPTIONS = {
     "direction": "Spacecraft travel direction through the region.",
     "type": "Crossing type identifier.",
     "catalogue": "Name of the source crossing catalogue.",
-    "pair_id": "Source crossing-pair identifier; missing when not available.",
-    "pair_id": "Meta crossing-pair identifier; missing when not available.",
+    "pair_id": "Crossing-pair identifier; missing when not available.",
     "x_mso": "Spacecraft X position in MSO coordinates (km).",
     "y_mso": "Spacecraft Y position in MSO coordinates (km).",
     "z_mso": "Spacecraft Z position in MSO coordinates (km).",
@@ -307,7 +307,7 @@ def _load_spacecraft_positions(times: pd.Series) -> pd.DataFrame:
     columns = ["x_mso", "y_mso", "z_mso"]
     timestamps = pd.DatetimeIndex(pd.to_datetime(times, utc=True))
     positions = np.full((len(timestamps), 3), np.nan, dtype=float)
-    valid_indices = np.flatnonzero(~timestamps.isna())
+    valid_indices = np.flatnonzero(np.logical_not(timestamps.isna().to_numpy()))
     valid_timestamps = timestamps.take(valid_indices)
     for year in valid_timestamps.year.unique():
         year_mask = valid_timestamps.year == year
@@ -426,7 +426,9 @@ def _read_hollman(path: Path) -> pd.DataFrame:
         ("UNPHYSICAL (MSp -> SW)", "Outwards"),
     }
     label_direction = pd.Series(
-        zip(raw["Label"], raw["Trajectory Direction"]), index=raw.index
+        list(zip(raw["Label"], raw["Trajectory Direction"])),
+        index=raw.index,
+        dtype=object,
     )
     crossing_indices = label_direction.map(_HOLLMAN_TYPE_BY_LABEL)
     unknown = crossing_indices.isna() & ~label_direction.isin(
@@ -475,7 +477,7 @@ def _read_zhong(directory: Path) -> pd.DataFrame:
                 last_text, format="%Y-%m-%d/%H:%M:%S", errors="coerce", utc=True
             )
             expanded, next_pair_id = _paired_timestamp_rows(
-                first_time,
+                cast(pd.Timestamp, first_time),
                 None if pd.isna(last_time) else last_time,
                 crossing_index,
                 next_pair_id,
@@ -508,7 +510,7 @@ def _read_sun(directory: Path) -> pd.DataFrame:
                 last_text, format="%Y %m %d %H %M %S.%f", errors="coerce", utc=True
             )
             expanded, next_pair_id = _paired_timestamp_rows(
-                first_time,
+                cast(pd.Timestamp, first_time),
                 None if pd.isna(last_time) else last_time,
                 crossing_index,
                 next_pair_id,

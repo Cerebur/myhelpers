@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import csv
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -50,13 +51,13 @@ _STRING_COLUMNS = [
     "detrend",
     "units_f",
     "units_P",
+    "field_resolution",
     "coordinate_system",
 ]
 _INTEGER_COLUMNS = ["psd_id", "n_fft", "n_window", "n_overlap"]
 _DATETIME_COLUMNS = ["datetime_start", "datetime_end"]
 _FLOAT_COLUMNS = [
     "DI",
-    "field_resolution",
     "x_start",
     "y_start",
     "z_start",
@@ -70,21 +71,47 @@ _NEXT_ID: dict[Path, int] = {}
 _PENDING_UPDATES: dict[Path, dict[int, dict[str, Any]]] = {}
 _PENDING_NEW_IDS: dict[Path, set[int]] = {}
 _DIRTY_CATALOGUES: set[Path] = set()
+_COLUMN_DESCRIPTIONS = {
+    "psd_id": "Unique identifier shared with the PSD data archive.",
+    "orbit_num": "Orbit number or string representation of an orbit aggregate.",
+    "crossing_ids": "JSON list of the first and last Meta crossing IDs used.",
+    "t_padding_start": "Time padding applied before the first crossing.",
+    "t_padding_end": "Time padding applied after the last crossing.",
+    "datetime_start": "Start timestamp of the field data used, in UTC.",
+    "datetime_end": "End timestamp of the field data used, in UTC.",
+    "window_function": "Window function used for the PSD calculation.",
+    "n_fft": "Number of samples used for the FFT.",
+    "n_window": "Number of samples per Welch window.",
+    "n_overlap": "Number of overlapping samples between windows.",
+    "scaling": "PSD scaling, such as density or spectrum.",
+    "detrend": "Detrending function used for the PSD calculation.",
+    "units_f": "Frequency units.",
+    "units_P": "Power spectral density units.",
+    "field_resolution": "Time resolution of the input field data. 'sec' means averaged to 1 sec and 'high' means native sampling rate.",
+    "coordinate_system": "Coordinate system of the input field data.",
+    "DI": "Orbit disturbance index from DI.csv.",
+    "x_start": "X coordinate of the input data at its start in aberrated MSM and km.",
+    "y_start": "Y coordinate of the input data at its start in aberrated MSM and km.",
+    "z_start": "Z coordinate of the input data at its start in aberrated MSM and km.",
+    "x_end": "X coordinate of the input data at its end in aberrated MSM and km.",
+    "y_end": "Y coordinate of the input data at its end in aberrated MSM and km.",
+    "z_end": "Z coordinate of the input data at its end in aberrated MSM and km.",
+}
 
 
 def _catalogue_paths(local: bool) -> tuple[Path, Path]:
-    """Build the Parquet and CSV paths for a catalogue location.
+    """Build the Parquet and text paths for a catalogue location.
 
     Args:
         local: If ``True``, use the local data directory. Otherwise, use the
             remote data directory.
 
     Returns:
-        A tuple containing the Parquet path followed by the CSV path.
+        A tuple containing the Parquet path followed by the text path.
     """
     root = Path(DATA_PTH_LOCAL if local else DATA_PTH_REMOTE)
     base_path = root / _CATALOGUE_DIRECTORY / _CATALOGUE_FILENAME
-    return base_path.with_suffix(".parquet"), base_path.with_suffix(".csv")
+    return base_path.with_suffix(".parquet"), base_path.with_suffix(".txt")
 
 
 def _empty_catalogue() -> pd.DataFrame:
@@ -133,8 +160,123 @@ def _restore_dtypes(frame: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def _persist_catalogue(frame: pd.DataFrame, parquet_path: Path, csv_path: Path) -> None:
-    """Write synchronized Parquet and CSV snapshots from one dataframe.
+def _read_catalogue_text(text_path: Path) -> pd.DataFrame:
+    """Read the tab-separated text cache and restore its recorded dtypes.
+
+    Args:
+        text_path: Path to the PSD metadata text file.
+
+    Returns:
+        The parsed metadata dataframe.
+
+    Raises:
+        OSError: If the file cannot be read.
+        ValueError: If its schema metadata is malformed.
+    """
+    schema = None
+    with text_path.open(encoding="utf-8") as text_file:
+        for line in text_file:
+            if line.startswith("# Schema: "):
+                schema = json.loads(line.removeprefix("# Schema: "))
+                break
+
+    frame = pd.read_csv(
+        text_path,
+        sep="\t",
+        comment="#",
+        keep_default_na=False,
+        na_values=[r"\N"],
+        skipinitialspace=True,
+    )
+    frame.columns = [str(column).strip() for column in frame.columns]
+    for column in frame.columns:
+        if frame[column].dtype == object:
+            frame[column] = frame[column].map(
+                lambda value: value.lstrip() if isinstance(value, str) else value
+            )
+        if column in _DATETIME_COLUMNS:
+            frame[column] = pd.to_datetime(frame[column], errors="coerce", utc=True)
+            continue
+        dtype = schema.get(column) if schema else None
+        if dtype and dtype != "object":
+            try:
+                frame[column] = frame[column].astype(dtype)
+            except (TypeError, ValueError):
+                pass
+    return frame
+
+
+def _write_catalogue_text(
+    frame: pd.DataFrame,
+    text_path: Path,
+    parquet_path: Path,
+    *,
+    local: bool,
+) -> None:
+    """Write a metadata header and a right-aligned, tab-separated table.
+
+    Args:
+        frame: Complete PSD metadata dataframe to write.
+        text_path: Destination path for the human-readable text file.
+        parquet_path: Path to the synchronized Parquet companion.
+        local: Whether the catalogue uses the local data directory.
+
+    Raises:
+        OSError: If the temporary text file cannot be written or replaced.
+    """
+    temporary_path = text_path.with_suffix(".tmp.txt")
+    schema = {column: str(dtype) for column, dtype in frame.dtypes.items()}
+    lines = [
+        "# PSD metadata catalogue",
+        "# Product: Metadata associated with PSDs in psd_archive.hd5.",
+        f"# Cache location: {'local' if local else 'remote'}",
+        f"# Parquet companion: {parquet_path.name}",
+        f"# Text file: {text_path.name}",
+        f"# Rows: {len(frame)}",
+        "# Row order: increasing psd_id",
+        "# Delimiter: tab (\\t)",
+        r"# Missing values: \N",
+        "# Timestamp convention: UTC",
+        f"# Schema: {json.dumps(schema, ensure_ascii=False)}",
+        "# Column descriptions:",
+    ]
+    for column in frame.columns:
+        description = _COLUMN_DESCRIPTIONS.get(column, "Additional catalogue metadata.")
+        missing = int(frame[column].isna().sum())
+        lines.append(
+            f"#   {column} | dtype={frame[column].dtype} | missing={missing} | "
+            f"{description}"
+        )
+    lines.extend(["# End metadata", ""])
+
+    display_values = [
+        [r"\N" if pd.isna(value) else str(value) for value in frame[column]]
+        for column in frame.columns
+    ]
+    widths = [
+        max([len(column), *(len(value) for value in values)])
+        for column, values in zip(frame.columns, display_values)
+    ]
+    with temporary_path.open("w", encoding="utf-8", newline="") as text_file:
+        text_file.write("\n".join(lines))
+        writer = csv.writer(text_file, delimiter="\t", lineterminator="\n")
+        writer.writerow(
+            [column.rjust(width) for column, width in zip(frame.columns, widths)]
+        )
+        for row_index in range(len(frame)):
+            writer.writerow(
+                [
+                    values[row_index].rjust(width)
+                    for values, width in zip(display_values, widths)
+                ]
+            )
+    temporary_path.replace(text_path)
+
+
+def _persist_catalogue(
+    frame: pd.DataFrame, parquet_path: Path, text_path: Path, *, local: bool
+) -> None:
+    """Write synchronized Parquet and human-readable text snapshots.
 
     Each snapshot is first written to a temporary file and then moved into
     place.
@@ -142,7 +284,8 @@ def _persist_catalogue(frame: pd.DataFrame, parquet_path: Path, csv_path: Path) 
     Args:
         frame: Complete catalogue state to write.
         parquet_path: Destination path for the Parquet snapshot.
-        csv_path: Destination path for the CSV snapshot.
+        text_path: Destination path for the text snapshot.
+        local: Whether the catalogue uses the local data directory.
 
     Raises:
         OSError: If a destination cannot be written or replaced.
@@ -150,11 +293,9 @@ def _persist_catalogue(frame: pd.DataFrame, parquet_path: Path, csv_path: Path) 
     """
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_parquet_path = parquet_path.with_suffix(".tmp.parquet")
-    temporary_csv_path = csv_path.with_suffix(".tmp.csv")
     frame.to_parquet(temporary_parquet_path, index=False)
-    frame.to_csv(temporary_csv_path, index=False, na_rep="")
     temporary_parquet_path.replace(parquet_path)
-    temporary_csv_path.replace(csv_path)
+    _write_catalogue_text(frame, text_path, parquet_path, local=local)
 
 
 def _apply_pending_updates(parquet_path: Path) -> None:
@@ -205,7 +346,7 @@ def _apply_pending_updates(parquet_path: Path) -> None:
 
 
 def _flush_path(parquet_path: Path) -> None:
-    """Persist one dirty in-memory catalogue to its Parquet and CSV paths.
+    """Persist one dirty in-memory catalogue to its Parquet and text paths.
 
     Args:
         parquet_path: Parquet path identifying the catalogue to flush.
@@ -216,11 +357,12 @@ def _flush_path(parquet_path: Path) -> None:
     """
     if parquet_path not in _DIRTY_CATALOGUES:
         return
-    csv_path = parquet_path.with_suffix(".csv")
+    text_path = parquet_path.with_suffix(".txt")
+    local = parquet_path == _catalogue_paths(local=True)[0]
     _apply_pending_updates(parquet_path)
     catalogue = _restore_dtypes(_CATALOGUE_CACHE[parquet_path])
     _CATALOGUE_CACHE[parquet_path] = catalogue
-    _persist_catalogue(catalogue, parquet_path, csv_path)
+    _persist_catalogue(catalogue, parquet_path, text_path, local=local)
     _DIRTY_CATALOGUES.discard(parquet_path)
 
 
@@ -260,8 +402,9 @@ def load_psd_catalogue(
 ) -> pd.DataFrame:
     """Load PSD metadata, creating an empty catalogue when neither cache exists.
 
-    Parquet is preferred. CSV is used when Parquet is absent, and a missing
-    companion file is regenerated so both cache formats stay synchronized.
+    Parquet is preferred. The tab-separated text file is used when Parquet is
+    absent, and a missing companion file is regenerated so both cache formats
+    stay synchronized. Legacy CSV caches are also accepted as a fallback.
 
     Args:
         local: If ``True``, use the local data directory. Otherwise, use the
@@ -278,7 +421,8 @@ def load_psd_catalogue(
         ImportError: If no Parquet engine is installed and the catalogue must
             be initialized or rewritten.
     """
-    parquet_path, csv_path = _catalogue_paths(local)
+    parquet_path, text_path = _catalogue_paths(local)
+    legacy_csv_path = parquet_path.with_suffix(".csv")
     if not refresh and parquet_path in _CATALOGUE_CACHE:
         _apply_pending_updates(parquet_path)
         return _CATALOGUE_CACHE[parquet_path].copy(deep=True)
@@ -296,14 +440,16 @@ def load_psd_catalogue(
             print(
                 f"PSD catalogue could not be read from parquet path {parquet_path}:\n{e}"
             )
-    if frame is None and csv_path.is_file():
-        frame = pd.read_csv(csv_path, keep_default_na=False, na_values=[""])
+    if frame is None and text_path.is_file():
+        frame = _read_catalogue_text(text_path)
+    if frame is None and legacy_csv_path.is_file():
+        frame = pd.read_csv(legacy_csv_path, keep_default_na=False, na_values=[""])
     if frame is None:
         frame = _empty_catalogue()
 
     frame = _restore_dtypes(frame)
-    if not loaded_from_parquet or not csv_path.is_file():
-        _persist_catalogue(frame, parquet_path, csv_path)
+    if not loaded_from_parquet or not text_path.is_file():
+        _persist_catalogue(frame, parquet_path, text_path, local=local)
     _CATALOGUE_CACHE[parquet_path] = frame
     _ID_TO_INDEX[parquet_path] = {
         int(psd_id): cast(int, row_index)
